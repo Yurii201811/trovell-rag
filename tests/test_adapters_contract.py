@@ -21,6 +21,7 @@ from __future__ import annotations
 from unittest.mock import MagicMock, patch
 
 import pytest
+from tenacity import RetryError
 
 from trovell.retrieval import retrieve_with_parent_resolution
 
@@ -545,3 +546,57 @@ class TestReingestionSchemaVersionUpdates:
             # Re-ingest removed all v1 points: no match
             mock_client.scroll.return_value = ([], None)
             assert adapter.collection_schema_version() == 0
+
+class TestQdrantRejectsAnUnembeddedChunk:
+    """A chunk with no embedding was never embedded — a pipeline bug,
+    not data to store.
+
+    Qdrant's `PointStruct` rejects `vector=None` but accepts
+    `vector=[]`, so a missing embedding must not be papered over with
+    an empty vector: that would write a point the store accepts and
+    the search would never match.
+    """
+
+    def _chunk(self, embedding):
+        from trovell.models import ChunkRecord, SourceMetadata
+
+        return ChunkRecord(
+            doc_id="doc1",
+            chunk_id="c-no-emb",
+            ingest_run_id="run1",
+            text="hello",
+            embedding=embedding,
+            element_type="paragraph",
+            source=SourceMetadata(
+                file_name="a.pdf", page_number=1, section_path=[]
+            ),
+            char_span=(0, 5),
+            content_hash="h",
+        )
+
+    @pytest.mark.parametrize("embedding", [None, []])
+    def test_a_chunk_with_no_embedding_writes_nothing(self, embedding):
+        with patch("trovell.adapters.QdrantClient") as mock_client_cls:
+            mock_client = MagicMock()
+            mock_client_cls.return_value = mock_client
+            from trovell.adapters import QdrantAdapter
+
+            adapter = QdrantAdapter(host="stub", port=6333)
+            # The store's `@retry` wrapper turns the failure into a
+            # tenacity RetryError; the cause is the ValueError.
+            with pytest.raises(Exception) as excinfo:
+                adapter.upsert([self._chunk(embedding)])
+            assert isinstance(excinfo.value, (ValueError, RetryError))
+            mock_client.upsert.assert_not_called()
+
+    def test_an_embedded_chunk_is_still_written(self):
+        with patch("trovell.adapters.QdrantClient") as mock_client_cls:
+            mock_client = MagicMock()
+            mock_client_cls.return_value = mock_client
+            from trovell.adapters import QdrantAdapter
+
+            adapter = QdrantAdapter(host="stub", port=6333)
+            adapter.upsert([self._chunk([0.1, 0.2, 0.3])])
+            mock_client.upsert.assert_called_once()
+            points = mock_client.upsert.call_args.kwargs["points"]
+            assert points[0].vector == [0.1, 0.2, 0.3]

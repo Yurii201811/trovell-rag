@@ -112,6 +112,9 @@ class OllamaVisionAdapter:
                     continue
                 raise
 
+        # Unreachable: the loop returns on success and raises otherwise.
+        raise VisionError("the vision model returned no usable caption")
+
     def health(self) -> bool:
         try:
             import httpx  # deferred; see the module header.

@@ -130,6 +130,26 @@ _PG_SCHEMA_VERSION_EXPR = (
 )
 
 
+def _require_embedding(chunk: ChunkRecord) -> List[float]:
+    """The chunk's embedding, or a loud failure.
+
+    `ChunkRecord.embedding` is optional because a chunk exists before
+    the embedder has run, but by the time a chunk reaches a vector
+    store it must have been embedded. Qdrant's `PointStruct` rejects
+    a missing vector anyway, so this raises the same kind of error
+    earlier and with a message that names the chunk — and it keeps
+    that failure from being papered over by passing an empty vector,
+    which Qdrant accepts silently.
+    """
+    embedding = chunk.embedding
+    if not embedding:
+        raise ValueError(
+            f"chunk {chunk.chunk_id!r} has no embedding; it was never "
+            "embedded, so it cannot be stored"
+        )
+    return embedding
+
+
 # Protocols
 
 
@@ -340,9 +360,9 @@ class OpenAICompatibleEmbedder:
                     "The vector store's collection may have to be re-created "
                     "at the new dimension",
                 ),
+                actual_dim=actual,
+                expected_dim=expected,
             )
-            error.actual_dim = actual
-            error.expected_dim = expected
             raise error
 
     @property
@@ -458,7 +478,14 @@ class QdrantAdapter:
 
         for i in range(0, len(chunks), batch_size):
             batch = chunks[i:i+batch_size]
-            points = [PointStruct(id=c.chunk_id, vector=c.embedding, payload=c.model_dump(exclude={"embedding"})) for c in batch]
+            points = [
+                PointStruct(
+                    id=c.chunk_id,
+                    vector=_require_embedding(c),
+                    payload=c.model_dump(exclude={"embedding"}),
+                )
+                for c in batch
+            ]
             self.client.upsert(collection_name="documents", points=points)
 
     @retry(wait=wait_exponential(multiplier=1, min=2, max=10), stop=stop_after_attempt(3))

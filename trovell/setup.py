@@ -425,15 +425,16 @@ def verify(values: Dict[str, str]) -> List[Check]:
                 else:
                     checks.append(Check("embedding dimension", True, f"{actual} dimensions"))
             except Exception as exc:
-                actual = getattr(exc, "actual_dim", None)
-                expected = getattr(exc, "expected_dim", None)
-                if actual is not None and expected is not None:
+                exc_actual = getattr(exc, "actual_dim", None)
+                exc_expected = getattr(exc, "expected_dim", None)
+                if exc_actual is not None and exc_expected is not None:
                     checks.append(
                         Check(
                             "embedding dimension",
                             False,
-                            f"the model returns {actual} dimensions, EMBED_DIM says {expected}",
-                            f"Set EMBED_DIM={actual} in .env",
+                            f"the model returns {exc_actual} dimensions, "
+                            f"EMBED_DIM says {exc_expected}",
+                            f"Set EMBED_DIM={exc_actual} in .env",
                         )
                     )
                 else:
@@ -814,9 +815,9 @@ class _Wizard:
                 + ", ".join(others[:6]) + "[/]"
             )
         # Pass self.values so in-session dimension edits are preserved
-        dim = _dimension_for(model, self.values)
+        dim_str = _dimension_for(model, self.values)
         self.set("EMBED_MODEL", model, "chosen")
-        self.set("EMBED_DIM",str(dim) if dim is not None else "", "chosen")
+        self.set("EMBED_DIM", dim_str, "chosen")
 
         if needs_key:
             self.set(

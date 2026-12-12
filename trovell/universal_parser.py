@@ -62,7 +62,7 @@ import threading
 import time
 from collections import Counter, OrderedDict, defaultdict
 from dataclasses import dataclass, field
-from typing import Optional, Protocol
+from typing import Any, Optional, Protocol
 
 from .config import env_float, env_int
 from .pdf_backend import FLAG_BOLD, page_is_renderable
@@ -146,8 +146,15 @@ class OcrAdapterProtocol(Protocol):
     vision adapter is configured. Returns "" on silent failure so the
     caller always gets a string. Kept separate from VisionCaptionAdapter
     so vision and OCR can be configured independently — most users will
-    have one or the other, not both."""
+    have one or the other, not both.
+
+    `transcribe_for_fallback` is the retry the parser uses after a
+    failed vision call. It is part of the contract, but the parser
+    still checks for it at runtime: an adapter written against an
+    older version of it will not have the method, and the plain
+    `transcribe` is the right thing to fall back to."""
     def transcribe(self, image_bytes: bytes, lang: Optional[str] = None) -> str: ...
+    def transcribe_for_fallback(self, image_bytes: bytes) -> str: ...
     def health(self) -> bool: ...
 
 
@@ -275,30 +282,48 @@ def _is_transient_vision_error(exc: BaseException) -> bool:
     try:
         import httpx
     except ImportError:  # pragma: no cover - httpx is a hard dependency
-        httpx = None
+        # httpx is a hard dependency, so this cannot happen in a
+        # working install. If it does, the error is not one of httpx's
+        # and is not transient as far as we can tell.
+        return False
 
-    if httpx is not None:
-        # A timeout is the model being slow or busy.
-        if isinstance(exc, httpx.TimeoutException):
-            return True
-        # ConnectError and ReadError are both NetworkError subclasses:
-        # the server was not there, or the connection dropped.
-        if isinstance(exc, httpx.NetworkError):
-            return True
-        # A protocol error means the connection was cut mid-response.
-        if isinstance(exc, httpx.ProtocolError):
-            return True
-        # The server answered with a status. 5xx and 429 are its fault
-        # or its load; the other 4xx are ours.
-        if isinstance(exc, httpx.HTTPStatusError):
-            status = exc.response.status_code
-            return status == 429 or status >= 500
+    # A timeout is the model being slow or busy.
+    if isinstance(exc, httpx.TimeoutException):
+        return True
+    # ConnectError and ReadError are both NetworkError subclasses:
+    # the server was not there, or the connection dropped.
+    if isinstance(exc, httpx.NetworkError):
+        return True
+    # A protocol error means the connection was cut mid-response.
+    if isinstance(exc, httpx.ProtocolError):
+        return True
+    # The server answered with a status. 5xx and 429 are its fault
+    # or its load; the other 4xx are ours.
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        return status == 429 or status >= 500
 
     return False
 
 
 def _clean_glyph_noise(text: str) -> str:
     return GLYPH_NOISE_RE.sub("", text).strip()
+
+
+def _html_attr(tag: Any, name: str) -> str:
+    """An HTML attribute as a plain string.
+
+    BeautifulSoup returns a list for a multi-valued attribute (`class`)
+    and a string for a single-valued one. `src`, `alt` and `title` are
+    single-valued, but the value is normalized anyway so a malformed
+    document cannot make the caller raise.
+    """
+    value = tag.get(name)
+    if value is None:
+        return ""
+    if isinstance(value, (list, tuple)):
+        value = " ".join(str(v) for v in value)
+    return str(value).strip()
 
 
 def _is_inside(box: tuple, container: tuple, pad: float = 2.0) -> bool:
@@ -788,12 +813,12 @@ class UniversalParser:
         return None
 
     @staticmethod
-    def _ocr_text_is_usable(text: str) -> bool:
+    def _ocr_text_is_usable(text: Optional[str]) -> bool:
         t = "".join((text or "").split())
         return len(t) >= 30 and sum(c.isalnum() for c in t) / len(t) >= 0.6
 
     @staticmethod
-    def _ocr_page_is_usable(text: str) -> bool:
+    def _ocr_page_is_usable(text: Optional[str]) -> bool:
         t = "".join((text or "").split())
         return (
             len(t) >= SCANNED_PAGE_MIN_OCR_CHARS
@@ -821,7 +846,7 @@ class UniversalParser:
         # works and only genuine tables (smaller bbox, multi-column rows)
         # survive.
         table_bboxes = []
-        table_items: list[tuple[str, object, tuple]] = []
+        table_items: list[tuple[str, ParsedElement, tuple]] = []
         for tab in tables:
             try:
                 if self._is_phantom_table(tab, page_rect):
@@ -836,7 +861,7 @@ class UniversalParser:
         # Text OUTSIDE table regions (used for actual element extraction below —
         # table cell text must not be double-extracted as loose paragraphs).
         outside_table_text_chars = 0
-        candidate_items: list[tuple[str, object, tuple]] = []
+        candidate_items: list[tuple[str, Any, tuple]] = []
         for block in blocks:
             bbox = block.bbox
             if any(_is_inside(bbox, tbox) for tbox in table_bboxes):
@@ -890,7 +915,7 @@ class UniversalParser:
             ocr_text = self.ocr.transcribe(png_bytes) if self.ocr else None
             if self._ocr_page_is_usable(ocr_text):
                 element.type = "paragraph"
-                element.text = ocr_text
+                element.text = ocr_text or ""
             elif self.vision:
                 context = (f"Full scanned page {page_num}. Transcribe all readable text, in reading "
                            f"order, and describe any charts or diagrams present.")
@@ -921,7 +946,7 @@ class UniversalParser:
                 clean_line = _clean_glyph_noise(line_str)
                 if not clean_line:
                     continue
-                sizes = Counter()
+                sizes: Counter[float] = Counter()
                 for s in line_spans:
                     sizes[round(s.size, 1)] += len(s.text.strip())
 
@@ -1264,8 +1289,8 @@ class UniversalParser:
 
     # -- reading order for multi-column pages (text + tables together) --
 
-    def _order_items_reading_order(self, items: list[tuple[str, object, tuple]],
-                                    page_width: float) -> list[tuple[str, object, tuple]]:
+    def _order_items_reading_order(self, items: list[tuple[str, Any, tuple]],
+                                    page_width: float) -> list[tuple[str, Any, tuple]]:
         """Sorts text blocks AND tables together by reading position, so a
         table interleaves at its true position on the page instead of being
         dumped after all of the page's text (which used to disorder the
@@ -1282,7 +1307,7 @@ class UniversalParser:
         return left + right
 
     @staticmethod
-    def _choose_column_boundary(items: list[tuple[str, object, tuple]],
+    def _choose_column_boundary(items: list[tuple[str, Any, tuple]],
                                  page_width: float) -> Optional[float]:
         """Pick the column gutter, not the widest whitespace run.
 
@@ -1630,7 +1655,7 @@ class UniversalParser:
             if longest > MAX_VISION_IMAGE_DIMENSION:
                 scale = MAX_VISION_IMAGE_DIMENSION / longest
                 new_size = (max(1, int(img.width * scale)), max(1, int(img.height * scale)))
-                img = img.resize(new_size, Image.LANCZOS)
+                img = img.resize(new_size, Image.Resampling.LANCZOS)
             out = io.BytesIO()
             img.save(out, format="JPEG", quality=VISION_JPEG_QUALITY)
             return out.getvalue(), "image/jpeg"
@@ -1821,6 +1846,10 @@ class UniversalParser:
             # produce the same empty answer, which is why the empty
             # attempt used to be final.
             try:
+                # `transcribe_for_fallback` is checked at runtime: an
+                # adapter written against an older version of it does
+                # not have the method, and the plain `transcribe` is the
+                # right thing to fall back to.
                 if getattr(type(self.ocr), "transcribe_for_fallback", None):
                     ocr_text = self.ocr.transcribe_for_fallback(image_bytes)
                 else:
@@ -1831,7 +1860,7 @@ class UniversalParser:
         if not self._ocr_text_is_usable(ocr_text):
             return False
         element.type = "paragraph"
-        element.text = ocr_text
+        element.text = ocr_text or ""
         element.skipped_reason = None
         return True
 
@@ -1842,9 +1871,12 @@ class UniversalParser:
         base_delay = max(0.0, env_float("VISION_RETRY_BASE_DELAY", 1.0))
 
         last_exc: Optional[BaseException] = None
+        vision = self.vision
+        if vision is None:
+            raise RuntimeError("no vision adapter is configured")
         for attempt in range(1, attempts + 1):
             try:
-                caption = self.vision.describe_image(
+                caption = vision.describe_image(
                     img_bytes, mime, context, max_tokens=max_tokens,
                 )
                 log.info("Vision caption succeeded on attempt %d/%d", attempt, attempts)
@@ -1865,7 +1897,9 @@ class UniversalParser:
 
         # Unreachable: the loop either returns or raises. The re-raise
         # keeps the original error rather than a bare "gave up".
-        raise last_exc  # pragma: no cover
+        if last_exc is not None:
+            raise last_exc  # pragma: no cover
+        raise RuntimeError("the vision retry loop exited without a result")  # pragma: no cover
 
     @staticmethod
     def _truncate_caption(text: str, max_sentences: int = CAPTION_MAX_SENTENCES) -> str:
@@ -1942,10 +1976,14 @@ class UniversalParser:
             footnotes_part = doc_file.part.part_related_by(
                 "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes"
             )
-            for fn in footnotes_part.element.iter("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}footnote"):
-                fn_id = fn.get("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}id")
-                if fn_id is not None:
-                    footnote_ids.add(fn_id)
+            # The footnotes part is an lxml element in python-docx, but
+            # the stub types it as `Part`, which has no `.element`.
+            footnotes_element = getattr(footnotes_part, "element", None)
+            if footnotes_element is not None:
+                for fn in footnotes_element.iter("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}footnote"):
+                    fn_id = fn.get("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}id")
+                    if fn_id is not None:
+                        footnote_ids.add(fn_id)
         except Exception:
             pass  # no footnotes part — fine
 
@@ -1965,7 +2003,8 @@ class UniversalParser:
                 page_breaks = 0
 
             if txt:
-                style = para.style.name or ""
+                para_style = para.style
+                style = (para_style.name if para_style is not None else None) or ""
                 if style.startswith("Heading"):
                     try:
                         level = int(style.replace("Heading", "").strip() or 1)
@@ -2286,8 +2325,8 @@ class UniversalParser:
         import base64 as _b64
         import re as _re
         for img in root.find_all("img"):
-            src = img.get("src", "").strip()
-            alt = img.get("alt", "").strip() or img.get("title", "").strip()
+            src = _html_attr(img, "src")
+            alt = _html_attr(img, "alt") or _html_attr(img, "title")
             if not src:
                 continue
             mime = "image/png"
@@ -2705,10 +2744,11 @@ class UniversalParser:
                 id_to_href[item_id] = href
 
         # Spine itemref ids give reading order.
-        spine_ids = [
-            ir.get("idref") for ir in opf_root.findall(".//opf:spine/opf:itemref", opf_ns)
-            if ir.get("idref")
-        ]
+        spine_ids: list[str] = []
+        for ir in opf_root.findall(".//opf:spine/opf:itemref", opf_ns):
+            idref = ir.get("idref")
+            if idref:
+                spine_ids.append(idref)
 
         opf_dir = opf_path.rsplit("/", 1)[0] if "/" in opf_path else ""
 

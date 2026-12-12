@@ -147,6 +147,11 @@ DEFAULTS: Dict[str, str] = {
     "OCR_ENABLED": "0",
     "OCR_PROVIDER": "tesseract",
     "OCR_LANG": "eng",
+    # How long one page may take to OCR, in seconds. 0 means no
+    # deadline. Tesseract kills the subprocess on timeout; RapidOCR
+    # cannot interrupt an ONNX inference, so it gives up on the call
+    # and the page is recorded as an OCR failure.
+    "OCR_TIMEOUT": "30",
     "TESSERACT_CMD": "",
     # -- rerank (opt-in: the `rerank` extra is not installed by default) ---
     "RERANK_ENABLED": "0",

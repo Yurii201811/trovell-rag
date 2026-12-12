@@ -235,6 +235,7 @@ list, with comments, is in `.env.example`.
 | `OCR_ENABLED` | `0` | OCR for scanned pages |
 | `OCR_PROVIDER` | `tesseract` | `tesseract` or `rapidocr` |
 | `OCR_LANG` | `eng` | Language code |
+| `OCR_TIMEOUT` | `30` | Seconds one page may take to OCR; `0` = no deadline |
 | `RERANK_ENABLED` | `0` | Cross-encoder reranking |
 | `RERANK_BACKEND` | — | `bge-local`, `flashrank` or `cohere`; unset = `bge-local` |
 | `RERANK_MODEL` | provider default | Cross-encoder id |

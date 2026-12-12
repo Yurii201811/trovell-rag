@@ -25,14 +25,12 @@ jobs:
         run: ruff check trovell tests scripts
 
   typecheck:
-    name: Typecheck (advisory)
+    name: Typecheck
     runs-on: ubuntu-latest
-    # mypy is advisory today: the package has ~30 pre-existing
-    # Optional-narrowing findings, mostly in the PDF parser's geometry
-    # helpers. It is wired up now so the count cannot grow, and it
-    # becomes blocking once the debt is paid. See README "Known
-    # limitations".
-    continue-on-error: true
+    # mypy is blocking: the package's type debt has been paid, so a new
+    # finding is a regression and fails the build. It was advisory from
+    # the day it was wired up until the Optional-narrowing findings in
+    # the PDF parser's geometry helpers were fixed.
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
