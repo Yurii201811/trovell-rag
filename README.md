@@ -258,7 +258,7 @@ your security posture.
 |---|---|---|
 | `sqlite` | nothing — a file next to your project | the default; a personal or team corpus |
 | `qdrant` | a running Qdrant | the corpus outgrows a file on disk |
-| `pgvector` | Postgres with the `pgvector` extension | you already run Postgres, and want one database |
+| `pgvector` | Postgres with the `pgvector` extension (0.5 or newer for the vector index) | you already run Postgres, and want one database |
 
 The local store is a SQLite file plus a cosine search over it — the
 standard library and nothing else, no server, no Docker. Its search
