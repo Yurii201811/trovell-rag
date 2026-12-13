@@ -15,7 +15,10 @@ The tests do not need a live Ollama, Qdrant or Postgres.
 """
 from __future__ import annotations
 
+import io
+import sys
 import threading
+import zipfile
 from unittest.mock import MagicMock
 
 import pytest
@@ -220,6 +223,33 @@ def test_ingest_returns_422_when_the_document_cannot_be_parsed(app_with_mocks):
     )
     assert res.status_code == 422
     assert "corrupt" in res.json()["detail"]
+
+
+@pytest.mark.parametrize("extension", ["docx", "pptx", "xlsx"])
+@pytest.mark.parametrize(("member", "data"), [
+    pytest.param(None, b"PK\x03\x04truncated", id="truncated"),
+    pytest.param("notes.txt", b"not an Office document", id="missing-metadata"),
+    pytest.param("[Content_Types].xml", b"<broken", id="invalid-xml"),
+    pytest.param("[Content_Types].xml", b"<unexpected/>", id="wrong-root"),
+])
+def test_ingest_rejects_corrupt_office_files(app_with_mocks, monkeypatch, extension, member, data):
+    app, _, embedder, _ = app_with_mocks
+    monkeypatch.setattr("trovell.main.parser", UniversalParser())
+    # Exercise the extension fallback even on hosts where libmagic detects a generic ZIP.
+    monkeypatch.setitem(sys.modules, "magic", None)
+    filename = f"report.{extension}"
+    if member is not None:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as archive:
+            archive.writestr(member, data)
+        data = buf.getvalue()
+
+    res = TestClient(app).post("/ingest", files={"files": (filename, data)})
+
+    assert res.status_code == 422
+    assert filename in res.json()["detail"]
+    assert "corrupt or unreadable" in res.json()["detail"]
+    embedder.embed.assert_not_called()
 
 
 def test_ingest_returns_503_when_the_embedder_is_unavailable(app_with_mocks):

@@ -114,6 +114,9 @@ for hit in hits:
 `POST /preview` is how you check what the parser made of a document
 before you commit it to the corpus.
 
+If the parser cannot open a corrupt DOCX, PPTX or XLSX file, a single-file
+`POST /ingest` returns `422` and names the unreadable file.
+
 ### `POST /search`
 
 ```bash

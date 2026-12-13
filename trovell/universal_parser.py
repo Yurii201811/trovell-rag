@@ -61,6 +61,8 @@ import re
 import threading
 import time
 from collections import Counter, OrderedDict, defaultdict
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Optional, Protocol
 
@@ -359,6 +361,18 @@ def _normalize_for_repeat_check(text: str) -> str:
     return re.sub(r"\d+", "#", text.strip().lower())
 
 
+@contextmanager
+def _opening_office_file(filename: str) -> Iterator[None]:
+    # Even well-formed XML with the wrong root can raise AttributeError in
+    # the Office readers. Wrap only the open call, not element extraction.
+    try:
+        yield
+    except (ImportError, MemoryError):
+        raise
+    except Exception as exc:
+        raise ValueError(f"{filename!r} is corrupt or unreadable.") from exc
+
+
 # Universal parser
 
 class UniversalParser:
@@ -446,11 +460,11 @@ class UniversalParser:
         if mime_type == "application/pdf":
             elements = self._safe_parse("PDF", self._parse_pdf, file_bytes)
         elif mime_type == "application/vnd.openxmlformats-officedocument.wordprocessingml.document":
-            elements = self._safe_parse("DOCX", self._parse_docx, file_bytes)
+            elements = self._safe_parse("DOCX", self._parse_docx, file_bytes, filename)
         elif mime_type == "application/vnd.openxmlformats-officedocument.presentationml.presentation":
-            elements = self._safe_parse("PPTX", self._parse_pptx, file_bytes)
+            elements = self._safe_parse("PPTX", self._parse_pptx, file_bytes, filename)
         elif mime_type == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":
-            elements = self._safe_parse("XLSX", self._parse_xlsx, file_bytes)
+            elements = self._safe_parse("XLSX", self._parse_xlsx, file_bytes, filename)
         elif mime_type == "text/html":
             elements = self._safe_parse("HTML", self._parse_html, file_bytes)
         elif mime_type in ("image/jpeg", "image/png", "image/webp"):
@@ -1941,7 +1955,7 @@ class UniversalParser:
 
     # -- other formats --------------------------------------------------
 
-    def _parse_docx(self, file_bytes: bytes) -> list[ParsedElement]:
+    def _parse_docx(self, file_bytes: bytes, filename: str) -> list[ParsedElement]:
         """DOCX parser.
 
         Pages: python-docx doesn't expose page numbers directly (it would
@@ -1965,7 +1979,8 @@ class UniversalParser:
         """
         import docx
 
-        doc_file = docx.Document(io.BytesIO(file_bytes))
+        with _opening_office_file(filename):
+            doc_file = docx.Document(io.BytesIO(file_bytes))
         elements: list[ParsedElement] = []
 
         # Collect footnote IDs to strip from body paragraphs.
@@ -2050,10 +2065,11 @@ class UniversalParser:
         bump_levels = (1,) if self._docx_page_by_heading else (1, 2)
         return self._renumber_pages_by_headings(elements, bump_levels=bump_levels)
 
-    def _parse_pptx(self, file_bytes: bytes) -> list[ParsedElement]:
+    def _parse_pptx(self, file_bytes: bytes, filename: str) -> list[ParsedElement]:
         import pptx
 
-        prs = pptx.Presentation(io.BytesIO(file_bytes))
+        with _opening_office_file(filename):
+            prs = pptx.Presentation(io.BytesIO(file_bytes))
         elements: list[ParsedElement] = []
         for i, slide in enumerate(prs.slides):
             title_shape = slide.shapes.title
@@ -2117,11 +2133,12 @@ class UniversalParser:
                 pass
         return self._attach_section_paths(elements)
 
-    def _parse_xlsx(self, file_bytes: bytes) -> list[ParsedElement]:
+    def _parse_xlsx(self, file_bytes: bytes, filename: str) -> list[ParsedElement]:
         import openpyxl
         from openpyxl.utils import column_index_from_string
 
-        wb = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True)
+        with _opening_office_file(filename):
+            wb = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True)
         elements: list[ParsedElement] = []
         for ws in wb.worksheets:
             # Skip hidden sheets — they typically contain scratch data or
