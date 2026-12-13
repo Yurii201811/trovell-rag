@@ -12,7 +12,7 @@ Embedding and vector-DB adapters behind small protocols. Implementations:
 import json
 import logging
 from contextlib import contextmanager
-from typing import Any, Dict, List, Optional, Protocol
+from typing import Any, Dict, List, Optional, Protocol, Tuple
 
 from tenacity import retry, stop_after_attempt, wait_exponential
 
@@ -128,6 +128,94 @@ _PG_SCHEMA_VERSION_EXPR = (
     "(CASE WHEN payload->>'schema_version' ~ '^[0-9]+$' "
     "THEN (payload->>'schema_version')::int END)"
 )
+
+# The v1 filter: a chunk is a child unless the payload says it is a
+# parent. The same expression builds the partial vector index and
+# filters the query, and the two must match exactly or the index is
+# not used.
+_PG_IS_PARENT_FALSE = "COALESCE((payload->>'is_parent')::boolean, false) = false"
+
+# The pgvector version that introduced the hnsw index. An older
+# server has the vector type but no way to index it, and the adapter
+# says so instead of failing the startup.
+_PG_HNSW_MIN_VERSION = (0, 5)
+
+# The indexes the pgvector backend needs and does not have.
+#
+# `hnsw` needs pgvector >= 0.5, and `vector_cosine_ops` matches the
+# cosine distance (`<=>`) that `_vector_search` orders by. Without an
+# index, every search is a sequential scan over the whole table with a
+# full sort, and every ingest deletes by scanning the whole table too.
+#
+# The children index is *partial*: it holds only the rows the v1
+# filter accepts. A plain HNSW index has the filter applied after the
+# ANN scan, so a filtered search can come back with fewer than
+# `top_k` rows; with the filter inside the index it cannot.
+#
+# `doc_id` is what `replace_chunks` and `delete_stale_chunks` delete
+# by — without it, replacing one document scans every row.
+#
+# The third field is the pgvector version the index needs, or None
+# when it needs nothing beyond a btree.
+_PG_INDEXES = (
+    ("idx_chunks_doc_id", "ON chunks (doc_id)", None),
+    (
+        "idx_chunks_embedding_hnsw",
+        "ON chunks USING hnsw (embedding vector_cosine_ops)",
+        _PG_HNSW_MIN_VERSION,
+    ),
+    (
+        "idx_chunks_embedding_hnsw_children",
+        "ON chunks USING hnsw (embedding vector_cosine_ops) "
+        f"WHERE {_PG_IS_PARENT_FALSE}",
+        _PG_HNSW_MIN_VERSION,
+    ),
+)
+
+
+def _pgvector_version(conn) -> Optional[Tuple[int, int]]:
+    """The installed pgvector version as (major, minor), or None.
+
+    None means "do not know" — the extension is missing, the catalog
+    cannot be read, or the version string is not a version. The
+    caller then tries the build and lets the server decide.
+    """
+    try:
+        row = conn.execute(
+            "SELECT extversion FROM pg_extension WHERE extname = 'vector'"
+        ).fetchone()
+    except Exception:
+        return None
+    if not row:
+        return None
+    parts = str(row[0]).split(".")
+    try:
+        return (int(parts[0]), int(parts[1]) if len(parts) > 1 else 0)
+    except ValueError:
+        return None
+
+
+def _pg_index_valid(conn, name: str) -> Optional[bool]:
+    """Is the index there, and is it usable?
+
+    True if the index exists and is valid, False if it exists but is
+    invalid, None if it does not exist — or if the catalog cannot be
+    read, which is treated as "do not know" and left to the build to
+    sort out.
+    """
+    try:
+        rows = conn.execute(
+            "SELECT i.indisvalid FROM pg_index i "
+            "JOIN pg_class c ON c.oid = i.indexrelid "
+            "WHERE i.indrelid = to_regclass('chunks') "
+            "AND c.relname = %s",
+            (name,),
+        ).fetchall()
+    except Exception:
+        return None
+    if not rows:
+        return None
+    return bool(rows[0][0])
 
 
 def _require_embedding(chunk: ChunkRecord) -> List[float]:
@@ -715,18 +803,29 @@ class PgVectorAdapter:
         with self.pool.connection() as conn:
             conn.execute("CREATE EXTENSION IF NOT EXISTS vector;")
             # Check the existing table's embedding dimension (if any)
-            # and fail clearly on mismatch. pgvector stores the dim
-            # in `pg_attribute.atttypmod` as `dim + VARHDRSZ` (the
-            # typmod header is 4 bytes per pgvector's vector.c
-            # typmod_in convention). The previous stub at this site
-            # did `pass` — silently creating a `chunks` table with
+            # and fail clearly on mismatch. The previous stub at this
+            # site did `pass` — silently creating a `chunks` table with
             # `embedding VECTOR({dim})` even when the table already
             # existed with a different dim, which produced vectors of
             # the wrong dim landing in a mismatched column.
             #
-            # `_VECTOR_TYPMOD_HEADER = 4` mirrors pgvector's source
-            # and is the only magic number in this block.
-            _VECTOR_TYPMOD_HEADER = 4
+            # pgvector keeps the dimension itself in
+            # `pg_attribute.atttypmod`: a `vector(3)` column has
+            # atttypmod 3. There is no typmod header to subtract —
+            # reading it as `dim + 4` made every existing table look
+            # like it had dim -1, and the check then aborted the
+            # startup of every deployment that had a corpus already.
+            # (Measured on pgvector 0.5.1 and 1.0.0.)
+            #
+            # A column declared as a bare `vector` has atttypmod -1:
+            # it takes any dimension, so there is nothing to compare
+            # and nothing to refuse.
+            #
+            # The dimension is read here, but the mismatch is raised
+            # at the end of the method, after the indexes have been
+            # built: the check aborts the startup, and a corpus that
+            # is already there still needs its indexes.
+            #
             # `to_regclass('chunks')` returns NULL when the table does
             # not exist yet; the plain cast `'chunks'::regclass` raises
             # UndefinedTable, which made the pgvector backend fail at
@@ -737,15 +836,10 @@ class PgVectorAdapter:
                 "WHERE attrelid = to_regclass('chunks') "
                 "  AND attname = 'embedding'"
             ).fetchone()
+            stored = None
             if existing_dim is not None:
-                stored = int(existing_dim[0]) - _VECTOR_TYPMOD_HEADER
-                if stored != dim:
-                    raise ValueError(
-                        f"PgVector table 'chunks' exists with embedding dim "
-                        f"{stored}, but config requests {dim}. Aborting to "
-                        f"prevent corruption. Re-create the table with the "
-                        f"correct dim or align EMBED_DIM with the table."
-                    )
+                atttypmod = int(existing_dim[0])
+                stored = atttypmod if atttypmod >= 0 else None
 
             conn.execute(f"""
                 CREATE TABLE IF NOT EXISTS chunks (
@@ -779,6 +873,91 @@ class PgVectorAdapter:
                     "table instead of seeking",
                     type(exc).__name__, exc,
                 )
+
+        # The vector and doc_id indexes. They are created outside the
+        # block above, so that the table's own transaction has been
+        # committed: `CREATE INDEX CONCURRENTLY` waits for every
+        # transaction that touched the table, and would otherwise wait
+        # for this one.
+        self._ensure_indexes()
+
+        # The dimension mismatch is raised last, so that a corpus that
+        # already exists still gets its indexes: the check below
+        # aborts the startup, and the indexes are what the next
+        # startup (with the dimension fixed) needs.
+        if stored is not None and stored != dim:
+            raise ValueError(
+                f"PgVector table 'chunks' exists with embedding dim "
+                f"{stored}, but config requests {dim}. Aborting to "
+                f"prevent corruption. Re-create the table with the "
+                f"correct dim or align EMBED_DIM with the table."
+            )
+
+    def _ensure_indexes(self) -> None:
+        """Create the vector index and the doc_id index.
+
+        `CREATE INDEX CONCURRENTLY` cannot run inside a transaction,
+        so each index is built on its own connection in autocommit
+        mode: indexing 100k chunks takes seconds, and the blocking
+        form holds an exclusive lock on `chunks` for that whole time.
+
+        A failed concurrent build leaves an INVALID index behind under
+        the same name, and `IF NOT EXISTS` would then skip it forever
+        — so an invalid index is dropped and built again.
+
+        A missing index is a performance problem, not a correctness
+        one: the searches still answer, they just scan. So a failure
+        here is logged and startup continues.
+        """
+        with self.pool.connection() as conn:
+            version = _pgvector_version(conn)
+        for name, ddl, needs in _PG_INDEXES:
+            if needs is not None and version is not None and version < needs:
+                # The server is too old for this index. Say so, and
+                # carry on: the searches still work, they just scan.
+                log.warning(
+                    "pgvector %d.%d does not support the %s index "
+                    "(it needs %d.%d or newer); searches will be a "
+                    "sequential scan until the server is upgraded",
+                    version[0], version[1], name, needs[0], needs[1],
+                )
+                continue
+            try:
+                with self.pool.connection() as conn:
+                    self._create_index_concurrently(conn, name, ddl)
+            except Exception as exc:
+                log.warning(
+                    "could not create the %s index on chunks (%s: %s); "
+                    "queries will fall back to a sequential scan",
+                    name, type(exc).__name__, exc,
+                )
+
+    @staticmethod
+    def _create_index_concurrently(conn, name: str, ddl: str) -> None:
+        """Build one index, concurrently, on an autocommit connection."""
+        autocommit = conn.autocommit
+        try:
+            conn.autocommit = True
+            if _pg_index_valid(conn, name) is False:
+                # A failed concurrent build leaves an INVALID index
+                # behind under the same name, and `IF NOT EXISTS`
+                # would skip it forever — so it is dropped and built
+                # again.
+                conn.execute(f'DROP INDEX CONCURRENTLY IF EXISTS "{name}"')
+            try:
+                conn.execute(
+                    f'CREATE INDEX CONCURRENTLY IF NOT EXISTS "{name}" {ddl}'
+                )
+            except Exception:
+                # The API and the worker both prepare the store at
+                # startup, and they can reach this at the same moment.
+                # One of them loses the race and its build fails with
+                # a duplicate name — but the index the other one built
+                # is the index we wanted.
+                if not _pg_index_valid(conn, name):
+                    raise
+        finally:
+            conn.autocommit = autocommit
 
     @retry(wait=wait_exponential(multiplier=1, min=2, max=10), stop=stop_after_attempt(3))
     def upsert(self, chunks: List[ChunkRecord], batch_size: int = 100) -> None:
@@ -1006,14 +1185,16 @@ class PgVectorAdapter:
     ) -> List[Dict[str, Any]]:
         """v1 path: filter `is_parent = false` via JSONB lookup.
         Legacy rows without the field default to `false` via
-        COALESCE so the helper's v1/v0 branching stays correct."""
+        COALESCE so the helper's v1/v0 branching stays correct.
+
+        The filter is the same expression the partial vector index is
+        built on, so the filter is satisfied by the index itself and
+        the search still returns `top_k` rows."""
         return self._vector_search(
             query_vector,
             top_k,
             score_threshold,
-            where_clause=(
-                " WHERE COALESCE((payload->>'is_parent')::boolean, false) = false"
-            ),
+            where_clause=f" WHERE {_PG_IS_PARENT_FALSE}",
         )
 
     def retrieve_parents(

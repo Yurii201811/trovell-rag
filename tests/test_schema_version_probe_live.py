@@ -25,6 +25,11 @@ The pgvector tests need the `vector` extension, so a plain Postgres
 will not do — the project's own compose profile does:
 
     docker compose --profile pgvector up -d pgvector
+
+They work in a schema of their own (`trovell_live_test`), so the
+server's own `chunks` table — the one a running deployment uses — is
+never touched. The test used to drop it, which destroyed the corpus
+of any server the suite was run against.
 """
 
 from __future__ import annotations
@@ -34,6 +39,13 @@ import uuid
 
 import pytest
 
+from tests.pg_live import (
+    drop_chunks_table,
+    ensure_schema,
+    live_dsn,
+    pg_available,
+    pg_conn,
+)
 from trovell.models import ChunkRecord, SourceMetadata
 
 # The collection the Qdrant adapter's probe reads. It is hardcoded
@@ -42,21 +54,11 @@ QDRANT_COLLECTION = "documents"
 
 
 def _pg_conn() -> str:
-    return os.environ.get(
-        "PG_CONN", "postgresql://user:pass@localhost:5432/db"
-    )
+    return pg_conn()
 
 
 def _pg_available() -> bool:
-    conn_str = _pg_conn()
-    try:
-        import psycopg
-
-        with psycopg.connect(conn_str, connect_timeout=3) as conn:
-            conn.execute("SELECT 1")
-        return True
-    except Exception:
-        return False
+    return pg_available()
 
 
 def _qdrant_available() -> bool:
@@ -103,10 +105,14 @@ class TestPgVectorLive:
     def adapter(self):
         from trovell.adapters import PgVectorAdapter
 
-        adapter = PgVectorAdapter(conn_info=_pg_conn())
+        ensure_schema()
+        dsn = live_dsn()
+        # The test schema's table only. The server's own `chunks`
+        # table belongs to whoever is running against it.
+        drop_chunks_table(dsn)
+        adapter = PgVectorAdapter(conn_info=dsn)
         yield adapter
-        with adapter.pool.connection() as conn:
-            conn.execute("DROP TABLE IF EXISTS chunks")
+        drop_chunks_table(dsn)
 
     def test_the_index_ddl_is_accepted_by_postgres(self, adapter):
         """The DDL has to run on a real server.
@@ -179,6 +185,16 @@ class TestQdrantLive:
             host=os.environ.get("QDRANT_HOST", "localhost"),
             port=int(os.environ.get("QDRANT_PORT", "6333")),
         )
+        # The adapter hardcodes the collection name, so the test
+        # cannot work in one of its own — and deleting the
+        # collection at the end would take a real deployment's
+        # corpus with it. So the test refuses to run against a
+        # server that already has one.
+        if adapter.client.collection_exists(QDRANT_COLLECTION):
+            pytest.skip(
+                f"the Qdrant server already has a {QDRANT_COLLECTION!r} "
+                f"collection; this test would delete it"
+            )
         yield adapter
         if adapter.client.collection_exists(QDRANT_COLLECTION):
             adapter.client.delete_collection(QDRANT_COLLECTION)

@@ -83,3 +83,32 @@ the confidence interval at R@5, and outside it at R@10.
 
 - The local store's default file name no longer orphans a corpus across
   the rename (see above).
+
+- The pgvector backend created no indexes at all: every search was a
+  sequential scan over the whole table with a full sort, and every
+  ingest deleted by scanning the whole table. It now builds an HNSW
+  vector index (cosine), a partial one for the v1 child filter, and a
+  `doc_id` index, all concurrently so the table stays readable while
+  they are built.
+
+- The pgvector backend read the stored vector dimension wrong (it
+  subtracted a 4-byte header pgvector does not add), so every startup
+  against an existing corpus aborted with a dimension mismatch. A
+  column declared as a bare `vector` — which takes any dimension — is
+  now accepted as it is.
+
+- The pgvector backend now says so, instead of failing, when the
+  server's pgvector is too old for the vector index (0.5 or newer is
+  needed).
+
+- The live pgvector tests work in a schema of their own. They used to
+  drop the `chunks` table in the server's own schema, which destroyed
+  the corpus of any server the test suite was run against.
+
+### Changed
+
+- The compose stack pins the pgvector image to
+  `pgvector/pgvector:1.0.0-pg16` instead of floating on `latest`. The
+  tag decides the pgvector version and the PostgreSQL major version.
+  Coming from the old image is a PostgreSQL 15 → 16 bump: remove the
+  `pg-data` volume and re-ingest.

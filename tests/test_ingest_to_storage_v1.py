@@ -615,18 +615,33 @@ class TestPgVectorUpsertPersistsV1Metadata:
         # The production code reads `conn.execute(...).fetchone()`
         # (not cursor.fetchone) for the dim check. The MagicMock's
         # conn.execute().fetchone() chain defaults to a fresh mock,
-        # so set the return_value explicitly. Stored dim=768 →
-        # atttypmod=772 (dim + 4-byte pgvector typmod header).
-        conn.execute.return_value.fetchone.return_value = (772,)
+        # so set the return_value explicitly. pgvector keeps the
+        # dimension itself in atttypmod — a `vector(768)` column has
+        # atttypmod 768, with no header to subtract (measured on
+        # pgvector 0.5.1 and 1.0.0).
+        conn.execute.return_value.fetchone.return_value = (768,)
         with pytest.raises(ValueError, match="dim 768"):
             adapter.ensure_collection("documents", dim=1024)
 
     def test_pgvector_ensure_collection_no_op_on_matching_dim(self):
         from tests.test_adapters_realtime import _make_pg_adapter
         adapter, _pool, conn, _cursor = _make_pg_adapter()
-        # Stored dim=1024 → atttypmod=1028. Same chain as above.
-        conn.execute.return_value.fetchone.return_value = (1028,)
+        # Stored dim=1024 → atttypmod=1024. Same chain as above.
+        conn.execute.return_value.fetchone.return_value = (1024,)
         # Should not raise.
+        adapter.ensure_collection("documents", dim=1024)
+
+    def test_pgvector_ensure_collection_accepts_an_unconstrained_column(self):
+        """A column declared as a bare `vector` takes any dimension.
+
+        pgvector reports atttypmod -1 for it. There is no dimension
+        to disagree with, so the check must stay quiet — otherwise
+        every deployment whose table was created by hand aborts its
+        startup against a dimension it does not actually store.
+        """
+        from tests.test_adapters_realtime import _make_pg_adapter
+        adapter, _pool, conn, _cursor = _make_pg_adapter()
+        conn.execute.return_value.fetchone.return_value = (-1,)
         adapter.ensure_collection("documents", dim=1024)
 
 

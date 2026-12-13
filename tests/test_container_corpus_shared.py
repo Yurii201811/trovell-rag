@@ -120,6 +120,28 @@ def test_qdrant_healthcheck_uses_perl_without_dev_tcp():
     assert "/dev/tcp" not in healthcheck, "the Qdrant healthcheck relies on Bash /dev/tcp"
 
 
+def test_the_pgvector_image_is_pinned():
+    """The image tag decides the pgvector version and the PostgreSQL
+    major version.
+
+    The adapter needs pgvector 0.5 or newer for the vector index, and
+    a floating tag makes both of those change under a running
+    deployment — the database stops starting on its own data
+    directory, and the index the adapter builds disappears.
+    """
+    text = _COMPOSE.read_text()
+    match = re.search(r"(?ms)^  pgvector:\n(.*?)(?=^  \w+:|\Z)", text)
+    assert match, "the pgvector service is missing from compose"
+    image = re.search(r"image:\s*(\S+)", match.group(1))
+    assert image, "the pgvector service has no image"
+    assert ":" in image.group(1), (
+        f"the pgvector image {image.group(1)!r} is not pinned to a version"
+    )
+    assert not image.group(1).endswith(":latest"), (
+        f"the pgvector image {image.group(1)!r} floats to whatever is newest"
+    )
+
+
 # ---------------------------------------------------------------------------
 # The behaviour the configuration buys
 # ---------------------------------------------------------------------------
